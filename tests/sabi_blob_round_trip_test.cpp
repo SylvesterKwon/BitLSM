@@ -25,7 +25,7 @@ BitLSMOptions MakeOptions() {
       AttrSpec(IndexType::kRange, PhysicalType::kFloat, 8),
       AttrSpec(IndexType::kEquality, PhysicalType::kVarBinary)};
   options.read_seqno = 0;
-  options.rho = 0.5;  // bin budget = attr_num/rho = 4, split per attr
+  options.rho = 0.5;  // bin budget = 1/rho = 2 per attr
   return options;
 }
 

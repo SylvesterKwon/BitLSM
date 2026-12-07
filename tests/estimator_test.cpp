@@ -22,7 +22,7 @@ using namespace bit_lsm;
 
 namespace {
 
-// {kRange i64, kEquality}; rho 0.1 -> 20 bins budget per SST.
+// {kRange i64, kEquality}; rho 0.1 -> 10 bins budget per attr.
 BitLSMOptions EstOptions() {
   BitLSMOptions o;
   o.attr_num = 2;
@@ -510,7 +510,11 @@ TEST_F(BitLSMTestBase, CumulativeDriftTriggersRebuild) {
 // merge of the written rows.
 TEST_F(BitLSMTestBase, UnorderedMergeMatchesReferenceOnRandomInput) {
   rocksdb_options_.disable_auto_compactions = true;
-  BitLSM& db = OpenDB(EstOptions());
+  // 20 bins per attr: every one of the 15 unordered values gets its own bin,
+  // keeping per-SST counts exact.
+  BitLSMOptions opt = EstOptions();
+  opt.rho = 0.05;
+  BitLSM& db = OpenDB(opt);
   std::mt19937 rng(20260721);
   std::map<std::string, double> reference;
   int64_t key = 0;
@@ -519,8 +523,6 @@ TEST_F(BitLSMTestBase, UnorderedMergeMatchesReferenceOnRandomInput) {
     for (int i = 0; i < rows; ++i, ++key) {
       std::string v = "v" + std::to_string(rng() % 15);
       reference[v] += 1.0;
-      // Constant ordered attr: its 1-bin cardinality leaves the whole bin
-      // budget to the unordered attr, keeping per-SST counts exact.
       ASSERT_TRUE(db.Put("k" + std::to_string(key), {int64_t{7}, v}, "p").ok());
     }
     FlushDB(db);
@@ -623,7 +625,7 @@ double CandidateRows(const EstimateResult& r) {
 }
 
 // 2000 rows in one SST: a0 = 0..1999 unique, a1 = 100 distinct values x20
-// rows. rho 0.1 x 2 attrs -> 20-bin budget, uniform water-fill -> B=[10,10],
+// rows. rho 0.1 -> 10-bin budget per attr -> B=[10,10],
 // so ordered bin mass = unordered bin mass = 2000/10 = 200 exactly.
 void FillBinShared2000(BitLSM& db) {
   for (int64_t i = 0; i < 2000; ++i)
@@ -797,7 +799,9 @@ TEST_F(BitLSMTestBase, CandidateFieldsNeutralWhenDisabled) {
 // point mass into the holes; the NDV floor must pull an equality back to
 // total/ndv, while ranges stay uncorrected.
 TEST_F(BitLSMTestBase, SparseDomainEqualityNdvFloor) {
-  BitLSM& db = OpenDB(EstOptions());
+  BitLSMOptions opt = EstOptions();
+  opt.rho = 0.125;  // 8 wide bins, so the raw smear is pronounced
+  BitLSM& db = OpenDB(opt);
   int rows = 0;
   for (int y = 1992; y <= 1998; ++y)
     for (int m = 1; m <= 12; ++m)
