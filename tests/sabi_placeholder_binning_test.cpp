@@ -18,7 +18,7 @@ using UDIB = rocksdb::UserDefinedIndexBuilder;
 
 namespace {
 
-// One kRange int64 attr + one kEquality attr; rho 0.25 -> bin budget 8.
+// One kRange int64 attr + one kEquality attr; rho 0.25 -> 4 bins per attr.
 BitLSMOptions MixedOptions() {
   BitLSMOptions o;
   o.attr_num = 2;

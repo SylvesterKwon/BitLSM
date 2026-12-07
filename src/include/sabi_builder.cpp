@@ -123,53 +123,27 @@ void SABIBuilder::OnKeyAdded(const Slice& key, ValueType type,
 }
 
 void SABIBuilder::SetBinningPolicy() {
-  // 1. Set target total bitmap index number
+  // 1. Set per-attr bitmap budget
   // rho: expected bin selectivity per point query (0, 1]
-  // e.g. rho=0.1 means 10 bins per attr on avg.
-  uint32_t target_total_bitmaps_cnt =
-      (uint32_t)(schema_.attr_num() / schema_.rho);
+  // e.g. rho=0.1 means at most 10 bins per attr.
+  uint32_t max_bitmaps_per_attr = (uint32_t)(1.0 / schema_.rho);
 
-  // 2. Set # of bitmaps for each attr
-  vector<uint32_t> cardinality(schema_.attr_num(), 0);
+  // 2. Set # of bitmaps for each attr: the budget, capped by the attr's
+  // distinct count
+  uint32_t total_bitmaps_num = 0;
   for (uint32_t i = 0; i < schema_.attr_num(); ++i) {
+    uint64_t distinct;
     if (schema_.index_types[i] == IndexType::kEquality) {
-      cardinality[i] = get<EqualityAttrBuf>(attr_buf_[i]).value_by_id.size();
+      distinct = get<EqualityAttrBuf>(attr_buf_[i]).value_by_id.size();
     } else {
       RangeAttrBuf& buf = get<RangeAttrBuf>(attr_buf_[i]);
       buf.Sort();
-      cardinality[i] = static_cast<uint32_t>(
-          std::min<uint64_t>(buf.distinct, target_total_bitmaps_cnt));
+      distinct = buf.distinct;
     }
-  }
-
-  // Attr weights, uniform.
-  vector<double> query_weight_vector(attr_buf_.size(), 1.0);
-  int32_t remaining_budget = target_total_bitmaps_cnt;
-  priority_queue<pair<double, uint32_t>> pq;  // {diminishing returns, attr idx}
-  uint32_t total_bitmaps_num = 0;
-
-  for (uint32_t i = 0; i < bitmap_index_.bitmap_nums.size(); ++i) {
     // Allocate at least 1 bin (prevent divide by zero)
-    bitmap_index_.bitmap_nums[i] = 1;
-    remaining_budget--;
-    total_bitmaps_num++;
-    // Delta cost = - N / b_i * (b_i + 1)
-    pq.push({query_weight_vector[i] / (bitmap_index_.bitmap_nums[i] *
-                                       (bitmap_index_.bitmap_nums[i] + 1)),
-             i});
-  }
-
-  while (remaining_budget > 0 && pq.size() > 0) {
-    auto [_, idx] = pq.top();
-    pq.pop();
-    if (cardinality[idx] <= bitmap_index_.bitmap_nums[idx]) continue;
-
-    bitmap_index_.bitmap_nums[idx]++;
-    remaining_budget--;
-    total_bitmaps_num++;
-    pq.push({query_weight_vector[idx] / (bitmap_index_.bitmap_nums[idx] *
-                                         (bitmap_index_.bitmap_nums[idx] + 1)),
-             idx});
+    bitmap_index_.bitmap_nums[i] = static_cast<uint32_t>(std::max<uint64_t>(
+        1, std::min<uint64_t>(distinct, max_bitmaps_per_attr)));
+    total_bitmaps_num += bitmap_index_.bitmap_nums[i];
   }
   bitmap_index_.bitmaps.resize(total_bitmaps_num);
 
