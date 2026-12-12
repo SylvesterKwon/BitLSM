@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <iostream>
 
+#include "bit_lsm_perf_context.h"
 #include "db/version_set.h"
 #include "rocksdb/options.h"
 #include "sabi.h"
@@ -16,8 +17,10 @@ using namespace roaring;
 void BitLSMMemTableIterator::FindNextValidEntry() {
   valid_ = false;
   Status s;
+  uint64_t visited = 0;
 
   while (iter_->Valid()) {
+    ++visited;
     ParsedInternalKey ikey;
 
     // 1. Skip corrupted key
@@ -43,11 +46,14 @@ void BitLSMMemTableIterator::FindNextValidEntry() {
     // 4. Filter query condition (nullptr compiled = consumer re-verifies)
     if (!compiled_ || compiled_->Eval(iter_->value())) {
       valid_ = true;
-      return;
+      break;
     }
 
     iter_->Next();
   }
+  if (PerfContext* perf = GetPerfContext(); perf->enabled)
+    perf->memtable_entries += visited;
+  if (valid_) return;
 
   // Exhausted: surface an error the underlying iterator stopped on, so the
   // merging iterator does not read it as end-of-data.
@@ -72,12 +78,14 @@ BitLSMMemTableIterator::~BitLSMMemTableIterator() {
 }
 
 void BitLSMMemTableIterator::SeekToFirst() {
+  PerfPhaseScope perf_scope(kPerfMemtableScan);
   iter_->SeekToFirst();
   FindNextValidEntry();
 }
 
 void BitLSMMemTableIterator::Next() {
   assert(Valid());
+  PerfPhaseScope perf_scope(kPerfMemtableScan);
   iter_->Next();
   FindNextValidEntry();
 }
