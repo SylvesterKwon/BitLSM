@@ -342,6 +342,7 @@ class SABITableIterator : public SABIInternalIterator {
   SABITableIterator(rocksdb::BlockBasedTable* bbt,
                     const QueryContext& query_ctx, int source_level,
                     uint64_t file_number);
+  ~SABITableIterator() override;
   void SeekToFirst() override;
   void Next() override;  // Get Next Data Entries
   rocksdb::Slice key() const override;

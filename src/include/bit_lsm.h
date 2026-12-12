@@ -12,6 +12,7 @@
 #include "bit_lsm_column_family.h"
 #include "bit_lsm_estimator.h"
 #include "bit_lsm_iterator.h"
+#include "bit_lsm_perf_context.h"
 #include "bit_lsm_query.h"
 #include "bit_lsm_utils.h"  // Attr
 
