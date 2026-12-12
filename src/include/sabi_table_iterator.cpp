@@ -15,6 +15,7 @@
 
 #include <bit_lsm_iterator.h>
 
+#include "bit_lsm_perf_context.h"
 #include "roaring.hh"
 #include "sabi.h"
 #include "table/block_based/block_based_table_reader.h"
@@ -138,6 +139,8 @@ SABITableIterator::SABITableIterator(BlockBasedTable* bbt,
       query_bitmap_(&EmptyBitmap()),
       bitmap_iter_(query_bitmap_->begin()),
       bitmap_end_(query_bitmap_->end()) {
+  PerfPhaseScope perf_scope(kPerfIndexEval);
+
   // 0. Pin the SABI entry for this iterator's lifetime; every bitmap
   // borrowed from the reader below depends on it.
   Status s = bbt_->GetUserDefinedIndexReader(ReadOptions(), &udi_entry_);
@@ -180,6 +183,8 @@ SABITableIterator::SABITableIterator(BlockBasedTable* bbt,
   BuildQueryBitmap(query_);
   bitmap_iter_ = query_bitmap_->begin();
   bitmap_end_ = query_bitmap_->end();
+  if (PerfContext* perf = GetPerfContext(); perf->enabled)
+    perf->candidates += query_bitmap_->cardinality();
 
   // 2. Get target block handles (binary search)
   int64_t last_added_block_idx = -1;
@@ -207,6 +212,16 @@ SABITableIterator::SABITableIterator(BlockBasedTable* bbt,
   prefetch_queue_.Prepare(&target_blocks_);
 }
 
+SABITableIterator::~SABITableIterator() {
+  // Release the bitmaps here, in member destruction order, so their cost
+  // lands in the index phase rather than in whichever phase destroys the
+  // iterator.
+  PerfPhaseScope perf_scope(kPerfIndexEval);
+  bitmap_pool_.clear();
+  pinned_bins_.clear();
+  span_prefetch_.reset();
+}
+
 const roaring::Roaring* SABITableIterator::Bin(uint32_t flat_idx) {
   SABIPinnedBin pin;
   const roaring::Roaring* view =
@@ -229,6 +244,8 @@ SABITableIterator::BitmapRef SABITableIterator::GetBitmapForSingleCondition(
     const SABICondition& cond, vector<const roaring::Roaring*>& buf) {
   BinSelection sel;
   if (!sabi_reader_->SelectBins(cond, &sel)) return {&EmptyBitmap(), nullptr};
+  if (PerfContext* perf = GetPerfContext(); perf->enabled)
+    perf->index_units += sel.last - sel.first + 1;
   if (sel.first == sel.last) return {Bin(sel.first), nullptr};
 
   // Merge bitmap (OR): one span load, so a cold range costs one read per

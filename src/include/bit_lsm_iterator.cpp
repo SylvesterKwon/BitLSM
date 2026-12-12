@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "bit_lsm_option.h"
+#include "bit_lsm_perf_context.h"
 #include "bit_lsm_shadow_check.h"
 #include "bit_lsm_utils.h"
 #include "rocksdb/db.h"
@@ -155,7 +156,9 @@ void BitLSMIterator::FetchNextBatch(uint32_t batch_size) {
     if (authoritative_scan_ || check_enabled_)
       candidate_values_.reserve(batch_size);
 
-    // 4. Get candidate keys
+    // 4. Get candidate keys. The freshness scope below nests inside this
+    // one, so each batch splits between the two phases.
+    PerfPhaseScope collect_scope(kPerfFetchValidate);
     while (smi_->Valid() && candidate_keys_.size() < batch_size) {
       ParsedInternalKey ikey;
       s = rocksdb::ParseInternalKey(smi_->key(), &ikey, false);
@@ -206,6 +209,8 @@ void BitLSMIterator::FetchNextBatch(uint32_t batch_size) {
     // newest visible versions and the leaves verified them, so they are the
     // answer as-is.
     if (authoritative_scan_) {
+      if (PerfContext* perf = GetPerfContext(); perf->enabled)
+        perf->freshness_skipped += candidate_keys_.size();
       batch_keys_.swap(candidate_keys_);
       batch_values_.swap(candidate_values_);
       skipped_batches_++;
@@ -214,6 +219,7 @@ void BitLSMIterator::FetchNextBatch(uint32_t batch_size) {
 
     // 5. Decide which candidates still need the authoritative re-fetch; with
     // the check off, all of them do.
+    PerfPhaseScope freshness_scope(kPerfFreshness);
     dirty_idx_.clear();
     if (check_enabled_) {
       for (uint32_t i = 0; i < candidate_keys_.size(); ++i) {
@@ -238,6 +244,11 @@ void BitLSMIterator::FetchNextBatch(uint32_t batch_size) {
     } else {
       dirty_idx_.resize(candidate_keys_.size());
       std::iota(dirty_idx_.begin(), dirty_idx_.end(), 0);
+    }
+
+    if (PerfContext* perf = GetPerfContext(); perf->enabled) {
+      perf->freshness_skipped += candidate_keys_.size() - dirty_idx_.size();
+      perf->freshness_multiget += dirty_idx_.size();
     }
 
     // 6. MultiGet only the dirty subset.
@@ -293,8 +304,11 @@ void BitLSMIterator::FetchNextBatch(uint32_t batch_size) {
 }
 
 void BitLSMIterator::SeekToFirst() {
-  // 1. SeekToFirst internal iterator
-  smi_->SeekToFirst();
+  // 1. SeekToFirst internal iterator. Each child loads its first block.
+  {
+    PerfPhaseScope perf_scope(kPerfFetchValidate);
+    smi_->SeekToFirst();
+  }
   latest_user_key_added.clear();
 
   // 2. Prepare next batch
