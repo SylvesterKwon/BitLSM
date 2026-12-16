@@ -234,7 +234,8 @@ void SABIBuilder::RangeAttrBuf::Sort() {
 // Bin thresholds for one kRange attribute: cut the sorted values into
 // `bitmap_nums[i]` runs of as near equal row mass as the values allow. Equal
 // mass minimises expected candidate waste, since only a range query's two end
-// bins can contribute rejected rows.
+// bins can contribute rejected rows. No bin is left empty, so with as many bins
+// as distinct values each value gets its own.
 //
 // Cut points are values that occur, never positions between them: a threshold
 // beside a value would keep a strict `< value` comparand inside the bin
@@ -279,7 +280,10 @@ void SABIBuilder::SetRangeBinningPolicy(uint32_t i) {
       const bool nearer_before =
           std::abs(static_cast<double>(cur) - target) <=
           std::abs(static_cast<double>(cur + run) - target);
-      if (own_bin || nearer_before) {
+      // The runs left fit one to a bin in the bins left after this one, so
+      // growing this bin would leave one of those empty.
+      const bool one_each = run_cnt - r < remaining_bins;
+      if (own_bin || nearer_before || one_each) {
         boundaries.push_back(v[sorted[runs[r]]]);
         boundary_run.push_back(static_cast<uint32_t>(r));
         remaining_mass -= cur;
@@ -290,14 +294,12 @@ void SABIBuilder::SetRangeBinningPolicy(uint32_t i) {
     cur += run;
   }
 
-  // The sweep closes at most bins-1 times, so at least one threshold is left
-  // over. Repeat the maximum so spare bins sit empty and the ends stay pinned
-  // to the exact data bounds for min/max pruning.
-  const string max_value(v[sorted.back()]);
-  while (boundaries.size() < static_cast<size_t>(bins) + 1) {
-    boundaries.push_back(max_value);
-    boundary_run.push_back(static_cast<uint32_t>(run_cnt - 1));
-  }
+  // bins <= distinct, so the sweep closed exactly bins-1 times. The last
+  // threshold is the maximum, which pins the ends to the exact data bounds for
+  // min/max pruning.
+  assert(remaining_bins == 1);
+  boundaries.push_back(v[sorted.back()]);
+  boundary_run.push_back(static_cast<uint32_t>(run_cnt - 1));
 
   // Bin of each row = (number of boundaries <= value) - 1, clamped, the same
   // rule SelectBins applies. Each threshold is a run's value, so one forward

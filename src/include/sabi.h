@@ -286,6 +286,9 @@ class SABIReader : public rocksdb::UserDefinedIndexReader {
   std::vector<AlignedPtr> managed_buffers_;
   SABIReaderMode mode_ = SABIReaderMode::kResident;
   const rocksdb::BlockBasedTable* table_ = nullptr;
+  // Per attr: every bin holds exactly one distinct value. For kRange that
+  // value is the bin's lower boundary, since every boundary is a stored value.
+  std::vector<bool> one_value_bins_;
   // First index of attr_idx's bin range in the flat bitmap array.
   uint32_t AttrBinOffset(uint32_t attr_idx) const;
   // The table's block cache; null when the table options disable it.

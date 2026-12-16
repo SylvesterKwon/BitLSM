@@ -232,6 +232,18 @@ SABIReader::SABIReader(Slice& index_block, SABIReaderMode mode) : mode_(mode) {
     }
   }
 
+  // As many distinct values as bins and no bin empty: one value per bin. The
+  // counts alone do not settle it, older blobs can pack values together and
+  // leave bins empty.
+  one_value_bins_.resize(attr_num);
+  for (uint32_t i = 0, off = 0; i < attr_num; ++i) {
+    const uint32_t bins = bitmap_index.bitmap_nums[i];
+    const auto first = bin_cardinalities.begin() + off;
+    one_value_bins_[i] = distinct_cnts[i] == bins &&
+                         std::find(first, first + bins, 0u) == first + bins;
+    off += bins;
+  }
+
   // 4. Materialize frozen bitmap views. Metadata mode skips this: its bitmaps
   // stay empty and nothing references index_block afterwards.
   if (mode_ == SABIReaderMode::kResident) {
@@ -501,6 +513,7 @@ size_t SABIReader::ApproximateMemoryUsage() const {
   usage += data_entries_cnt_psum.capacity() * sizeof(uint32_t);
   usage += block_handles.capacity() * sizeof(BlockHandle);
   usage += distinct_cnts.capacity() * sizeof(uint64_t);
+  usage += one_value_bins_.capacity() / 8;
   usage += bin_cardinalities.capacity() * sizeof(uint32_t);
   usage += bitmap_offsets_.capacity() * sizeof(uint32_t);
   usage += bitmap_sizes_.capacity() * sizeof(uint32_t);
@@ -574,10 +587,15 @@ bool SABIReader::SelectBins(const SABICondition& cond,
   const int32_t end_bin =
       cond.win.hi_unbounded ? last : bin_of(cond.win.hi, cond.win.hi_open);
   if (end_bin < 0) return false;  // whole interval below the leftmost bin
-  int32_t start_bin = bin_of(cond.win.lo, /*open=*/false);
-  if (start_bin < 0) start_bin = 0;
-  // bin_of is monotone, so start_bin <= end_bin. Boundary bins are included;
-  // per-row verification trims their extra rows.
+  int32_t start_bin = std::max(bin_of(cond.win.lo, /*open=*/false), 0);
+  // The bin lo falls in may hold values on both sides of lo, so it is read and
+  // per-row verification trims the extra rows. A one-value bin holds only its
+  // boundary, which tells whether it is in the window.
+  if (one_value_bins_[cond.attr_idx]) {
+    const int c = boundaries[start_bin].compare(cond.win.lo);
+    if (c < 0 || (c == 0 && cond.win.lo_open)) ++start_bin;
+  }
+  if (start_bin > end_bin) return false;  // window falls between two values
   out->first = bitmap_offset + static_cast<uint32_t>(start_bin);
   out->last = bitmap_offset + static_cast<uint32_t>(end_bin);
   return true;
