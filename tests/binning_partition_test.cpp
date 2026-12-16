@@ -2,6 +2,7 @@
 #include <rocksdb/db.h>
 #include <rocksdb/user_defined_index.h>
 
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@ BitLSMOptions F64Options() {
 // Builder plus the reader over its blob; the builder owns the bytes.
 struct BuiltIndex {
   std::unique_ptr<SABIBuilder> builder;
+  rocksdb::Slice blob;
   std::unique_ptr<SABIReader> reader;
 };
 
@@ -56,9 +58,8 @@ BuiltIndex BuildF64Index(const std::vector<double>& values) {
   UDIB::BlockHandle block_handle{/*offset=*/100, /*size=*/4096};
   built.builder->AddIndexEntry(rocksdb::Slice(keys.back()), nullptr,
                                block_handle, &scratch);
-  rocksdb::Slice blob;
-  EXPECT_TRUE(built.builder->Finish(&blob).ok());
-  built.reader = std::make_unique<SABIReader>(blob);
+  EXPECT_TRUE(built.builder->Finish(&built.blob).ok());
+  built.reader = std::make_unique<SABIReader>(built.blob);
   return built;
 }
 
@@ -111,15 +112,14 @@ TEST_F(BitLSMTestBase, StrictLessThanExcludesTheBinItsBoundStartsAt) {
   // handled by the same branch, so this is the guard on the other side.
   EXPECT_EQ(CountCandidates(db, less_equal), static_cast<size_t>(kLow + kHigh));
 
-  // Not symmetric: bins are half-open [lo, hi), so `>= 1.0` starts exactly at
-  // the 1.0 bin, while `> 0.0` must keep the bin 0.0 sits in.
+  // Each of the two values has its own bin, so the lower bound is as sharp as
+  // the upper one: `> 0.0` drops the 0.0 bin.
   const BitLSMQuery greater_equal(
       std::vector<QueryCondition>{{0, CompareOp::GREATER_EQUAL, 1.0}});
   const BitLSMQuery greater(
       std::vector<QueryCondition>{{0, CompareOp::GREATER, 0.0}});
   EXPECT_EQ(CountCandidates(db, greater_equal), static_cast<size_t>(kHigh));
-  EXPECT_EQ(CountCandidates(db, greater), static_cast<size_t>(kLow + kHigh))
-      << "strict > pruned more than the thresholds allow";
+  EXPECT_EQ(CountCandidates(db, greater), static_cast<size_t>(kHigh));
 }
 
 // The range logic assumes every threshold is a stored value; that is what
@@ -144,4 +144,103 @@ TEST(BinningBoundarySnap, ThresholdsLandOnValuesThatOccur) {
         << "threshold " << j << " = " << OkeyToF64(okey)
         << " is not a value any row holds";
   }
+}
+
+// Equal row mass alone would merge the light values and leave bins empty.
+TEST(BinningBudget, EveryValueGetsItsOwnBinWhenTheBudgetCoversThem) {
+  const std::vector<int> counts = {1, 1, 400, 2, 1, 1, 900, 1, 1, 1};
+  std::vector<double> values;
+  for (size_t v = 0; v < counts.size(); ++v)
+    values.insert(values.end(), counts[v], static_cast<double>(v));
+  BuiltIndex built = BuildF64Index(values);
+
+  const auto& bm = built.reader->bitmap_index;
+  ASSERT_EQ(bm.bitmap_nums[0], counts.size());
+  const auto& boundaries = std::get<BytesList>(bm.binning_policy[0]);
+  ASSERT_EQ(boundaries.size(), counts.size() + 1);
+  for (size_t b = 0; b < counts.size(); ++b) {
+    EXPECT_EQ(OkeyToF64(OkeyFromBytes(boundaries[b])), static_cast<double>(b));
+    EXPECT_EQ(built.reader->BinCardinality(b), counts[b]) << "bin " << b;
+  }
+}
+
+// More values than bins: light values must share, but no bin may go unused.
+TEST(BinningBudget, NoBinIsLeftEmpty) {
+  for (int distinct : {50, 51, 60, 99, 400}) {
+    for (int heavy : {0, distinct / 2, distinct - 1}) {
+      std::vector<double> values;
+      for (int v = 0; v < distinct; ++v)
+        values.insert(values.end(), v == heavy ? 5000 : 1,
+                      static_cast<double>(v));
+      BuiltIndex built = BuildF64Index(values);
+      ASSERT_EQ(built.reader->bitmap_index.bitmap_nums[0], 50u);
+      for (uint32_t b = 0; b < 50; ++b)
+        EXPECT_GT(built.reader->BinCardinality(b), 0u)
+            << "bin " << b << ", distinct " << distinct << ", heavy " << heavy;
+    }
+  }
+}
+
+// With one value per bin a range reads exactly the matching rows, wherever
+// its bounds fall.
+TEST_F(BitLSMTestBase, OneValueBinsGiveExactRangeCandidates) {
+  BitLSMOptions options = F64Options();
+  auto& db = OpenDB(options);
+  const std::vector<int> counts = {3, 40, 1, 1, 25, 2};  // values 0, 10, ...
+  int key = 0;
+  for (size_t v = 0; v < counts.size(); ++v)
+    for (int n = 0; n < counts[v]; ++n)
+      BITLSM_ASSERT_OK(db.Put("k" + std::to_string(key++), {10.0 * v}, "p"));
+  BITLSM_ASSERT_OK(db.GetInternalDB()->Flush(rocksdb::FlushOptions()));
+
+  for (double lo = -5; lo <= 55; lo += 5) {
+    for (double hi = lo; hi <= 60; hi += 5) {
+      for (CompareOp lo_op : {CompareOp::GREATER, CompareOp::GREATER_EQUAL}) {
+        for (CompareOp hi_op : {CompareOp::LESS, CompareOp::LESS_EQUAL}) {
+          size_t expected = 0;
+          for (size_t v = 0; v < counts.size(); ++v) {
+            const double x = 10.0 * v;
+            if ((lo_op == CompareOp::GREATER ? x > lo : x >= lo) &&
+                (hi_op == CompareOp::LESS ? x < hi : x <= hi))
+              expected += counts[v];
+          }
+          const BitLSMQuery q(
+              std::vector<OrClause>{{{0, lo_op, lo}}, {{0, hi_op, hi}}});
+          EXPECT_EQ(CountCandidates(db, q), expected)
+              << "lo " << lo << " hi " << hi << " strict_lo "
+              << (lo_op == CompareOp::GREATER) << " strict_hi "
+              << (hi_op == CompareOp::LESS);
+        }
+      }
+    }
+  }
+}
+
+// Older blobs can have as many bins as distinct values and still pack several
+// values into one bin, with another bin empty. The bin lo falls in must be
+// read there: it can hold values above lo.
+TEST(BinningBudget, AnEmptyBinKeepsTheBinTheLowerBoundFallsIn) {
+  BuiltIndex built = BuildF64Index({0.0, 10.0, 20.0});
+  SABICondition cond;
+  cond.attr_idx = 0;
+  cond.win =
+      ByteInterval::FromOp(CompareOp::GREATER, OkeyToBytes(F64ToOkey(5.0)));
+  BinSelection sel;
+  ASSERT_TRUE(built.reader->SelectBins(cond, &sel));
+  EXPECT_EQ(sel.first, 1u);
+  EXPECT_EQ(sel.last, 2u);
+
+  // Zero the last bin's cardinality in the directory (layout in sabi.h).
+  std::string blob = built.blob.ToString();
+  uint32_t dir = 0;
+  memcpy(&dir, blob.data() + blob.size() - 12, sizeof(dir));
+  const size_t cards = dir + 4 + 1 + 4 + 4 + 8;  // one attr
+  uint32_t card = 0;
+  memcpy(&card, blob.data() + cards + 2 * 4, sizeof(card));
+  ASSERT_EQ(card, 1u);
+  memset(blob.data() + cards + 2 * 4, 0, sizeof(card));
+  rocksdb::Slice patched(blob);
+  SABIReader reader(patched);
+  ASSERT_TRUE(reader.SelectBins(cond, &sel));
+  EXPECT_EQ(sel.first, 0u);
 }
